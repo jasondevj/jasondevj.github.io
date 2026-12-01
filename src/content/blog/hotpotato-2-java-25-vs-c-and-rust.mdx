@@ -1,0 +1,260 @@
+---
+title: "How far can I push Java? Racing a 2010 HTTP client against C and Rust"
+description: "I wanted to see how close Java can get to hand-written C and Rust, so I took hotpotato, a Netty HTTP client from 2010, rebuilt it on Java 25 and raced it. This is how that went."
+pubDate: 2026-12-02
+tags: [java, performance, netty, jvm]
+draft: false
+---
+
+import BenchChart from '../../components/post/BenchChart.astro';
+
+I wanted to find out how far I could push Java.
+
+I don't mean "fast enough for a web app". I mean: if I kept measuring and kept going, how close could a JVM program get to code written by hand in C and Rust? And where exactly would it stop?
+
+I needed something real to push, and I had a candidate sitting on my GitHub. [hotpotato](https://github.com/jasondevj/hotpotato) is an HTTP client for the JVM that Bruno de Carvalho wrote in 2010 on top of Netty 3. It was built for one thing: raw throughput on the server side, with HTTP/1.1 pipelining, connection reuse, and one client instance shared by every thread. In 2011 I worked on my copy of it and added client managers for running several clients together. Then, like most side projects, it sat untouched for fifteen years.
+
+An HTTP client is a good test of Java's limits. It's made of everything the JVM is supposed to be bad at: huge numbers of small, short-lived objects, threads handing work to each other, and a hot path where every microsecond shows.
+
+Here's how it went. Java beat my hand-written C client at one thing, lost to it badly at another, and showed me that most of the gap has less to do with the language than with what the code does with every response.
+
+## Rule one: measure before you touch anything
+
+The old code still compiled on Java 25, once the build stopped asking for `-source 1.6`. It ran, too. So the question was never "does it work" but "how fast can it go".
+
+Before changing a single line, I built the thing I'd lean on for the rest of the project: a benchmark. A fixed HTTP server, a harness with five workloads, and every result taken as the median of five forked JVMs, run interleaved so thermal drift hits every version equally. If I was going to say anything about Java's limits, I needed numbers I could trust.
+
+It paid off straight away. My first move was the obvious one: upgrade Netty 3.2 to Netty 3.10, the last Netty 3 release, and take the free win. Pipelined throughput went down, not up.
+
+> Measure every upgrade. "Newer" and "faster" are not the same word.
+
+## The client was fighting its own garbage collector
+
+So I opened the profiler, and it told a story I didn't expect. In pipelined mode, **close to half of the wall time went to garbage collection**, with full collections back to back.
+
+The cause was one small piece of code. Every request scheduled a timeout on Netty's timer wheel, and the timer task held a reference to the request. Nobody cancelled it when the response arrived. So every finished request, with its response and its body processor, stayed reachable for the full 2-second timeout. At hundreds of thousands of requests per second, that's a mountain of dead requests the GC has to keep alive and copy around.
+
+That also explained most of the slower upgrade. In Netty 3.10, every one of those requests held on to a bigger object graph, and its timer could only accept so many new timeouts at a time.
+
+That second part was the next wall. Netty 3.10's timer only moves 100,000 new timeouts into the wheel per tick, and hotpotato ticked every 500 ms. That's a hard ceiling of 200,000 requests per second, however fast the rest of the code is. Above it, pending timeouts pile up until the heap runs out. A 20 ms tick removed the ceiling, and swapping the event queue for a `LinkedTransferQueue` took pipelining past a million requests per second for the first time.
+
+Pushing that hard also flushed out two bugs that had been there all along:
+
+- **A permanent hang.** All dispatching ran on a single event thread. If anything threw on it, the thread died silently, and every request queued afterwards waited forever, timeouts included. When one of the builds hung during a benchmark run, its dispatcher thread was simply gone from the thread dump.
+- **`terminate()` crashed** with a `ClassCastException` whenever requests were still queued, so the client leaked its threads on shutdown.
+
+## Tearing out the middle
+
+Patching had got me a long way, but now every profile pointed at the same thing: the architecture. Every request crossed threads three or four times, from the caller to the dispatcher, then to an I/O thread, then back. And that single dispatcher thread sat at 95% CPU. No amount of tuning gets you past a design like that.
+
+So for 2.0, I rewrote the core on Netty 4.2:
+
+- **No dispatcher thread.** Each host gets a lock-free queue. Connections live on Netty's event loops and pull requests from that queue themselves, so a connection that just read a response writes the next request straight away, without a thread hand-off.
+- **A lock-free future.** Completing a request is a single compare-and-set. Waiting threads are parked only if someone is actually waiting, so there are no monitors and no `wait`/`notify`.
+- **No timer entry per request.** Each request stores its own deadline, and each connection scans its in-flight requests every 10 ms.
+- **Netty 4 underneath.** That means pooled buffers and native transports: io_uring or epoll on Linux, kqueue on macOS.
+
+## Pipelining is batching, and I'd just removed it
+
+The new core's first version was slower than it should have been, and the reason taught me the most useful lesson of the whole project. Whenever a request arrived, it woke any connection that had spare capacity. That sounds right, but it spread requests thinly over every connection, one write and one TCP segment per request. Pipelining is fast because it batches, and I had just removed the batching. Waking only idle connections, and letting busy ones pick up queued requests in a single write when their responses arrive, took it from 598k to 1.83M requests per second.
+
+The same idea applies to requests issued from a completion listener, the usual pattern in async code. They now go straight to a connection on the same I/O thread, skipping the shared queue entirely. That was worth another 7%.
+
+## Building the opponents
+
+A faster hotpotato only answered half the question. To find out how far Java could really go, I needed something to race. So I wrote the opponents myself:
+
+- **C:** hand-written on epoll/kqueue, with pre-encoded request bytes and no pool, no futures, no timeouts and no allocation. It's as close to the hardware as I could get. It runs in two modes. *Raw parse* only looks for the end of the headers and the `Content-Length`. The other mode parses every response properly with [picohttpparser](https://github.com/h2o/picohttpparser), the parser inside the H2O web server, and frames bodies like a real client (`Content-Length` or chunked).
+- **Rust, tokio:** the same algorithm and the same two modes on tokio's async runtime, using [httparse](https://github.com/seanmonstar/httparse), the parser inside hyper.
+- **Rust, hyper:** the client most Rust services use (reqwest is built on it), with its connection pool.
+- **The JDK's `java.net.http.HttpClient`:** the standard-library baseline.
+
+macOS loopback turned out to be hiding a lot, so the race ran in a Linux VM (8 vCPUs) on my Mac, an M4 Pro. Treat the absolute numbers as indicative, but the comparisons are like for like: every client hit the same server with the same workloads. Each native client ran with 4, 8 and 16 threads, and the tables show its best: C was fastest with 8 threads, one per vCPU, and the Rust clients with 4. hotpotato used its defaults and ran two ways: with blocking callers, and driven from completion listeners the way the native loops are.
+
+Linux, where everything runs faster, also flushed out a race in my own code. A finished request gave back its slot in the queue limit just after its future completed. So a caller that awaited a future and immediately submitted again could be told the queue was full. Slots are now released first.
+
+## Round one: keep-alive
+
+This is the everyday case: one service calling another, here over 16 kept-alive connections.
+
+<BenchChart
+	title="Keep-alive, 16 connections"
+	subtitle="Fastest first"
+	columns={[
+		{ label: 'Requests/s', bar: true },
+		{ label: 'CPU per request', lowerIsBetter: true },
+		{ label: 'p99 latency', lowerIsBetter: true },
+	]}
+	rows={[
+		{ name: 'C', detail: 'picohttpparser', cells: ['1.80M', '2.4 µs', '18 µs'] },
+		{ name: 'C', detail: 'raw parse', cells: ['1.76M', '2.4 µs', '19 µs'] },
+		{ name: 'hotpotato 2.0', detail: 'driven from listeners', hot: true, cells: ['1.12M', '4.8 µs', '30 µs'] },
+		{ name: 'hotpotato 2.0', detail: 'blocking callers', hot: true, cells: ['464k', '13.5 µs', '63 µs'] },
+		{ name: 'Rust tokio', detail: 'raw parse', cells: ['368k', '7.8 µs', '113 µs'] },
+		{ name: 'Rust tokio', detail: 'httparse', cells: ['367k', '7.9 µs', '112 µs'] },
+		{ name: 'Rust hyper', cells: ['290k', '12.2 µs', '127 µs'] },
+		{ name: 'JDK HttpClient', cells: ['42k', '75.6 µs', '745 µs'] },
+	]}
+/>
+
+Driven from listeners, hotpotato reached about **62% of hand-written C**. It did 3× the tokio clients, almost 4× hyper and 26× the JDK's own client. Even with plain blocking callers, it did 1.6× what hyper does.
+
+Remember what the C client skips: no pool, no futures, no timeouts, no allocation. hotpotato parses every header, completes a future and tracks a deadline for every request, and still got within reach. I'll take that.
+
+## Round two: pipelining, where C ran away
+
+Then pipelining, with 10 connections and 50 requests in flight on each, and the picture flipped. hyper and the JDK client don't pipeline, so they sat this one out.
+
+<BenchChart
+	title="Pipelining, 10 connections with 50 requests in flight each"
+	subtitle="Fastest first"
+	columns={[
+		{ label: 'Requests/s', bar: true },
+		{ label: 'CPU per request', lowerIsBetter: true, bar: true },
+	]}
+	rows={[
+		{ name: 'C', detail: 'picohttpparser', cells: ['27.6M', '0.12 µs'] },
+		{ name: 'C', detail: 'raw parse', cells: ['22.8M', '0.18 µs'] },
+		{ name: 'Rust tokio', detail: 'raw parse', cells: ['8.70M', '0.31 µs'] },
+		{ name: 'Rust tokio', detail: 'httparse', cells: ['8.68M', '0.30 µs'] },
+		{ name: 'hotpotato 2.0', detail: 'driven from listeners', hot: true, cells: ['4.37M', '1.7 µs'] },
+		{ name: 'hotpotato 2.0', detail: 'separate submitting thread', hot: true, cells: ['2.31M', '2.5 µs'] },
+	]}
+/>
+
+C was about 6× ahead, and Rust about 2×. The CPU column says it best: a pipelined request cost hotpotato 1.7 µs, against 0.12 µs for C. That isn't a tuning gap. Something structural was going on.
+
+## Was it the parsing?
+
+My first guess was that native clients win because they barely parse anything. So I gave them real parsers, and the answer was a clear no. Rust with httparse runs exactly as fast as its raw mode. C with picohttpparser is even faster than my raw mode, most likely because my naive search for `content-length:` does more work than a well-tuned parser. Parsing properly is essentially free in native code.
+
+The difference is what happens to the parsed response. Both native parsers hand back pointers into the receive buffer: nothing is copied and nothing is allocated. Netty's decoder does the opposite. It copies every header into `String` objects in a freshly built hash table, wraps the body in a reference-counted object, and sends two messages per response through its handler pipeline. In hotpotato's profile, that accounts for about two thirds of the 1.2 KB allocated per request. Add the future, the listeners and the deadline tracking, and you get to 1.7 µs.
+
+The runtime model matters as much as the language, too. Rust on tokio runs the same algorithm with the same parser as the C client, and is 3× slower at pipelining and 5× slower at keep-alive. That's the cost of its async task scheduler.
+
+## The things I was sure would work
+
+By this point I had learned to distrust my instincts. Plenty of ideas I was sure would help didn't. Each one was measured and then removed:
+
+- **Virtual threads for the blocking transport:** 13% slower, with 80% more CPU. Every blocking socket read becomes a park and unpark through the poller.
+- **Spreading pipelined requests evenly across connections:** throughput dropped from 1.03M to 188k. Even is not the same as efficient.
+- **Other garbage collectors:** Parallel GC gained nothing over G1. ZGC sped up some pipelined runs and slowed keep-alive traffic down.
+- **Disabling Netty's leak detector, re-enabling `Unsafe`, a cheaper queue:** each showed up clearly in the profiler and made no measurable difference.
+- **Busy polling on macOS:** slower, because kqueue's poller spins inside the kernel. Hold on to that one.
+
+Profilers show where time goes. Only an A/B run shows whether removing it matters.
+
+## Round three: latency, and the time Java beat C
+
+The last round is pure latency: one caller, one connection, one request at a time.
+
+With its defaults, hotpotato driven from listeners came within a few microseconds of C and level with hyper. Blocking callers were about 2× slower than C. That gap is thread hand-offs, not HTTP work: a blocking Java caller hands each request to an I/O thread and has to be woken up when the response arrives.
+
+So I went after the wake-ups. Busy polling had made things worse on macOS, but on Linux epoll can busy-wait natively. I turned it on, together with a short spin in the waiting thread before it parks, and ran the round again.
+
+<BenchChart
+	title="One caller, one connection"
+	subtitle="Fastest first"
+	columns={[
+		{ label: 'Requests/s', bar: true },
+		{ label: 'p50 latency', lowerIsBetter: true, bar: true },
+	]}
+	rows={[
+		{ name: 'hotpotato 2.0', detail: 'busy polling + spinning', hot: true, cells: ['63.6k', '16 µs'] },
+		{ name: 'C', detail: 'picohttpparser', cells: ['40.2k', '24 µs'] },
+		{ name: 'C', detail: 'raw parse', cells: ['39.9k', '23 µs'] },
+		{ name: 'Rust tokio', detail: 'raw parse', cells: ['37.7k', '26 µs'] },
+		{ name: 'Rust tokio', detail: 'httparse', cells: ['37.5k', '26 µs'] },
+		{ name: 'hotpotato 2.0', detail: 'driven from listeners', hot: true, cells: ['33.9k', '29 µs'] },
+		{ name: 'Rust hyper', cells: ['33.3k', '29 µs'] },
+		{ name: 'hotpotato 2.0', detail: 'blocking caller', hot: true, cells: ['19.0k', '51 µs'] },
+		{ name: 'JDK HttpClient', cells: ['13.1k', '75 µs'] },
+	]}
+	note="The busy-polling row comes from a separate run on the same VM, in which default hotpotato measured the same as here (19.1k vs 19.0k requests/s)."
+/>
+
+63.6k requests per second, a p50 of 16 µs and a p99 of 22 µs. Java, faster than my C client.
+
+With an asterisk, and it's a big one. It isn't like for like, because the C client sleeps in `epoll_wait` and pays a wake-up for every response. The price is CPU: each spinning thread holds a full core even when idle, and each request costs about twice the CPU. And under load it backfires. With 16 concurrent callers, the same settings cut throughput by three quarters. It's an opt-in for a few latency-critical callers with cores to spare, not a default.
+
+## So, how far can you push Java?
+
+Further than "fast enough", but not all the way to C. After all the measuring, this is where I landed:
+
+<BenchChart
+	title="hotpotato against hand-written C"
+	subtitle="hotpotato's requests per second in each round, as a share of the best C client"
+	nameLabel="Round"
+	compareToTop={false}
+	reference={{ value: '100%', label: 'Hand-written C' }}
+	columns={[{ label: 'Share of C', bar: true }]}
+	rows={[
+		{ name: 'Keep-alive', detail: 'driven from listeners', hot: true, cells: ['62%'] },
+		{ name: 'Pipelining', detail: 'driven from listeners', hot: true, cells: ['16%'] },
+		{ name: 'One request at a time', detail: 'driven from listeners', hot: true, cells: ['84%'] },
+		{ name: 'One request at a time', detail: 'busy polling + spinning', hot: true, cells: ['158%'] },
+	]}
+/>
+
+- **Everyday traffic:** a full-featured Java client can reach around 60% of a bare C loop, and comfortably beat my async Rust clients and the JDK's own client.
+- **Latency:** it can match C, and even beat it, if you're willing to spend cores spinning.
+- **Pipelining:** native code is far ahead, and now I know why. C and Rust hand you pointers into a buffer. hotpotato hands you objects: parsed headers, a future, listeners and a deadline. You need all of that when the server is somebody else's, and all of it costs.
+
+What showed up in every profile wasn't really the language. It was allocation, thread hand-offs and wake-ups, and those are design choices that can change. The parsing experiment points straight at the next one: decode responses in place and only build header objects when someone asks for them. That's what I want to try next.
+
+The lessons I'm keeping, whatever language I'm in:
+
+- Measure every change, including upgrades.
+- Batching beats spreading work evenly.
+- The same idea can win on one platform and lose on another, so measure where you deploy.
+- A profiler tells you where the time goes, not whether removing it will matter.
+
+## Push it yourself
+
+hotpotato 2.0 needs Java 25 and is Apache-2.0 licensed. It isn't on Maven Central yet, so for now build it from source:
+
+```sh
+git clone https://github.com/jasondevj/hotpotato
+cd hotpotato
+mvn install
+```
+
+```xml
+<dependency>
+    <groupId>com.jasondevj</groupId>
+    <artifactId>hotpotato</artifactId>
+    <version>2.0.0-SNAPSHOT</version>
+</dependency>
+```
+
+```java
+DefaultHttpClient client = new DefaultHttpClient();
+client.setMaxConnectionsPerHost(10);
+client.init();
+
+FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/");
+request.headers().set(HttpHeaderNames.HOST, "example.com");
+
+client.execute("example.com", 80, request, new BodyAsStringProcessor())
+      .addListener(future -> {
+          if (future.isSuccessfulResponse()) {
+              System.out.println(future.getProcessedResult());
+          }
+      });
+```
+
+Turn on `setPipelining(true)` for servers that handle pipelining correctly. If you're coming from 0.8, the [README](https://github.com/jasondevj/hotpotato) lists what changed. The packages moved to `com.jasondevj.hotpotato`, and the Netty types are now Netty 4's.
+
+The defaults are safe for general use. If you know your workload, these are the knobs that made a measurable difference:
+
+- **Chain follow-up requests from the completion listener.** The listener runs on the I/O thread that owns the connection, so the next request goes straight onto that connection, with no queue and no wake-up.
+- **`setAwaitSpinMicros(n)`**, and on Linux **`setBusyPollIo(true)`** with a small `setIoThreads(n)`, are the latency trick above. Use them for a few latency-sensitive callers on a machine with spare cores.
+- **`setMaxQueuedRequests(Integer.MAX_VALUE)`** turns off the queue limit and the counter every thread shares to enforce it. That gave 4–10% more pipelined throughput, worth having when something upstream already bounds the load.
+- **`setIoThreads(n)`** matters more than most settings, and the best value depends on the platform. Pipelining did best with one I/O thread per connection everywhere. For keep-alive traffic, macOS was fastest with just 2 threads for 16 connections, while Linux wanted about one per core. The default, two per core, is never far off.
+- **`-XX:+UseCompactObjectHeaders`** (production-ready since Java 25) cut the memory allocated per request by about 10%, with no code change.
+
+Everything in this post can be reproduced from the repository. `src/benchmark/compare.sh` A/B-tests any two versions, and `src/benchmark/native/compare-native.sh` runs the C, Rust and JDK race.
+
+I'd love to see numbers from hardware I don't have, especially bare-metal Linux with io_uring, which I could only test inside a VM. If you try hotpotato or run the benchmarks, open an issue on [GitHub](https://github.com/jasondevj/hotpotato) with what you found, good or bad.
+
+*hotpotato was created by Bruno de Carvalho in 2010. Version 2.0 keeps his design goals, his session API and his name in the code.*

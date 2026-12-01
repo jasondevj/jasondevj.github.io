@@ -1,0 +1,431 @@
+---
+interface Column {
+	label: string;
+	lowerIsBetter?: boolean;
+	bar?: boolean;
+}
+
+interface Row {
+	name: string;
+	detail?: string;
+	hot?: boolean;
+	cells: string[];
+}
+
+interface Props {
+	title: string;
+	subtitle?: string;
+	columns: Column[];
+	rows: Row[];
+	reference?: { value: string; label: string };
+	note?: string;
+	nameLabel?: string;
+	compareToTop?: boolean;
+}
+
+const { title, subtitle, columns, rows, reference, note, nameLabel = 'Client', compareToTop = true } = Astro.props;
+
+const SUFFIX: Record<string, number> = { k: 1e3, M: 1e6 };
+
+function magnitude(text: string): number {
+	const match = text.match(/^([\d.]+)\s*([kM]?)/);
+	if (!match) return 0;
+	return parseFloat(match[1]) * (SUFFIX[match[2]] ?? 1);
+}
+
+const scaleMax = columns.map((column, index) => {
+	const values = rows.map((row) => magnitude(row.cells[index]));
+	if (reference && column.bar) values.push(magnitude(reference.value));
+	return Math.max(...values);
+});
+
+const referenceShare = reference ? magnitude(reference.value) / scaleMax[0] : 0;
+
+const template = columns
+	.map((column) => (column.bar ? 'minmax(0, 2fr)' : 'minmax(4.5rem, 0.7fr)'))
+	.join(' ');
+
+const narrowTemplate = columns
+	.map((column) => (column.bar ? 'minmax(0, 2.6fr)' : 'minmax(3.4rem, 0.55fr)'))
+	.join(' ');
+---
+
+<figure
+	class="bench"
+	style={`--metrics: ${template}; --metrics-narrow: ${narrowTemplate}; --ref: ${referenceShare}`}
+	data-bench
+	data-compare={compareToTop ? '' : undefined}
+>
+	<figcaption class="head">
+		<span class="title">{title}</span>
+		{subtitle && <span class="subtitle">{subtitle}</span>}
+		{
+			reference && (
+				<span class="ref-key">
+					<span class="ref-swatch" aria-hidden="true" />
+					{reference.label}
+				</span>
+			)
+		}
+	</figcaption>
+
+	<div class="grid" role="table" aria-label={title}>
+		<div class="row header" role="row">
+			<span class="name-head" role="columnheader">{nameLabel}</span>
+			{
+				columns.map((column) => (
+					<span class:list={['col-head', { numeric: !column.bar }]} role="columnheader">
+						{column.label}
+						{column.lowerIsBetter && <span class="hint">lower is better</span>}
+					</span>
+				))
+			}
+		</div>
+
+		{
+			rows.map((row) => (
+				<div
+					class:list={['row', 'data', { hot: row.hot }]}
+					role="row"
+					tabindex="0"
+					data-name={row.detail ? `${row.name}, ${row.detail}` : row.name}
+					data-primary={row.cells[0]}
+					data-share={magnitude(row.cells[0]) / magnitude(rows[0].cells[0])}
+				>
+					<span class="name" role="rowheader">
+						<span class="client">{row.name}</span>
+						{row.detail && <span class="detail">{row.detail}</span>}
+					</span>
+					{columns.map((column, index) =>
+						column.bar ? (
+							<span class="cell bar-cell" role="cell">
+								{reference && index === 0 && <span class="ref-line" aria-hidden="true" />}
+								<span class="track">
+									<span
+										class="bar"
+										style={`--w: ${magnitude(row.cells[index]) / scaleMax[index]}`}
+										aria-hidden="true"
+									/>
+									<span class="value">{row.cells[index]}</span>
+								</span>
+							</span>
+						) : (
+							<span class="cell numeric" role="cell">
+								{row.cells[index]}
+							</span>
+						),
+					)}
+				</div>
+			))
+		}
+	</div>
+
+	{note && <p class="note">{note}</p>}
+	<div class="tip" role="status" aria-live="polite" hidden></div>
+</figure>
+
+<script>
+	for (const figure of document.querySelectorAll<HTMLElement>('[data-bench]')) {
+		const tip = figure.querySelector<HTMLElement>('.tip')!;
+		const rows = [...figure.querySelectorAll<HTMLElement>('.row.data')];
+		const leader = rows[0]?.dataset.name ?? '';
+		const compares = figure.hasAttribute('data-compare');
+
+		const show = (row: HTMLElement) => {
+			const share = Number(row.dataset.share);
+			const comparison =
+				row === rows[0] ? 'Top of this chart' : `${Math.round(share * 100)}% of ${leader}`;
+
+			const value = document.createElement('strong');
+			value.textContent = row.dataset.primary ?? '';
+			const name = document.createElement('span');
+			name.textContent = row.dataset.name ?? '';
+			const relation = document.createElement('span');
+			relation.className = 'tip-share';
+			relation.textContent = comparison;
+			tip.replaceChildren(value, name, ...(compares ? [relation] : []));
+			tip.hidden = false;
+
+			const figureBox = figure.getBoundingClientRect();
+			const rowBox = row.getBoundingClientRect();
+			const top = rowBox.top - figureBox.top - tip.offsetHeight - 6;
+			tip.style.top = `${Math.max(0, top)}px`;
+			tip.style.left = `${Math.min(rowBox.width * 0.32, figureBox.width - tip.offsetWidth)}px`;
+		};
+
+		const hide = () => {
+			tip.hidden = true;
+		};
+
+		for (const row of rows) {
+			row.addEventListener('pointerenter', () => show(row));
+			row.addEventListener('focus', () => show(row));
+			row.addEventListener('pointerleave', hide);
+			row.addEventListener('blur', hide);
+		}
+	}
+</script>
+
+<style>
+	.bench {
+		--bar-rest: #aab2c2;
+		--label-room: 4.6rem;
+		position: relative;
+		margin-inline: 0;
+		padding: 1.25rem 1.4rem 1rem;
+		border-radius: var(--radius-l);
+		background: var(--white);
+		box-shadow: inset 0 0 0 1px var(--rule-strong);
+		font-family: var(--font-sans);
+		font-size: var(--t-ui);
+		font-variant-numeric: tabular-nums;
+	}
+
+	.head {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 0.25rem 0.75rem;
+		margin: 0 0 0.9rem;
+		font-size: inherit;
+		color: inherit;
+	}
+
+	.title {
+		font-family: var(--font-display);
+		font-size: 1.15rem;
+		font-weight: 750;
+		letter-spacing: -0.015em;
+		color: var(--ink);
+	}
+
+	.subtitle {
+		color: var(--quiet);
+	}
+
+	.ref-key {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+		color: var(--quiet);
+	}
+
+	.ref-swatch {
+		width: 2px;
+		height: 0.9rem;
+		background: var(--ink);
+	}
+
+	.grid {
+		display: grid;
+	}
+
+	.row {
+		display: grid;
+		grid-template-columns: minmax(9rem, 1.15fr) var(--metrics);
+		align-items: center;
+		column-gap: 1.1rem;
+		padding: 0.55rem 0.6rem;
+		border-radius: var(--radius-s);
+	}
+
+	.row.data + .row.data {
+		border-top: 1px solid var(--rule);
+	}
+
+	.header {
+		align-items: end;
+		padding-block: 0 0.5rem;
+		border-bottom: 1px solid var(--rule-strong);
+		border-radius: 0;
+		font-size: var(--t-small);
+		font-weight: 650;
+		color: var(--quiet);
+	}
+
+	.col-head {
+		display: flex;
+		flex-direction: column;
+		line-height: 1.3;
+	}
+
+	.hint {
+		font-weight: 500;
+	}
+
+	.numeric {
+		text-align: right;
+		align-items: flex-end;
+	}
+
+	.data {
+		outline: none;
+		transition: background-color 0.15s var(--ease);
+	}
+
+	.data:hover,
+	.data:focus-visible {
+		background: var(--paper);
+	}
+
+	.data:focus-visible {
+		box-shadow: inset 0 0 0 2px var(--c);
+	}
+
+	.name {
+		display: flex;
+		flex-direction: column;
+		min-width: 0;
+		line-height: 1.3;
+	}
+
+	.client {
+		font-weight: 650;
+		color: var(--ink);
+	}
+
+	.detail {
+		font-size: var(--t-small);
+		color: var(--quiet);
+	}
+
+	.cell.numeric {
+		color: var(--body);
+	}
+
+	.hot .cell.numeric {
+		color: var(--ink);
+		font-weight: 650;
+	}
+
+	.bar-cell {
+		position: relative;
+		align-self: stretch;
+		display: flex;
+		align-items: center;
+	}
+
+	.track {
+		flex: 1;
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		min-height: 1.5rem;
+	}
+
+	.bar {
+		flex: none;
+		width: max(3px, calc((100% - var(--label-room)) * var(--w)));
+		height: 12px;
+		border-radius: 0 4px 4px 0;
+		background: var(--bar-rest);
+	}
+
+	.hot .bar {
+		background: var(--c);
+	}
+
+	.value {
+		position: relative;
+		z-index: 2;
+		flex: none;
+		margin-left: -0.2rem;
+		padding-inline: 0.2rem;
+		border-radius: 4px;
+		background: var(--white);
+		color: var(--body);
+		white-space: nowrap;
+	}
+
+	.data:hover .value,
+	.data:focus-visible .value {
+		background: var(--paper);
+	}
+
+	.hot .value {
+		font-weight: 700;
+		color: var(--ink);
+	}
+
+	.ref-line {
+		position: absolute;
+		inset-block: -0.55rem;
+		z-index: 1;
+		left: calc((100% - var(--label-room)) * var(--ref));
+		width: 2px;
+		margin-left: -1px;
+		background: var(--ink);
+		opacity: 0.7;
+	}
+
+	.note {
+		margin: 0.85rem 0.6rem 0;
+		font-size: var(--t-small);
+		line-height: 1.5;
+		color: var(--quiet);
+	}
+
+	.tip {
+		position: absolute;
+		z-index: 2;
+		display: flex;
+		flex-direction: column;
+		gap: 0.1rem;
+		max-width: 18rem;
+		padding: 0.55rem 0.75rem;
+		border-radius: var(--radius-s);
+		background: var(--ink);
+		color: #e9ebf2;
+		font-size: var(--t-small);
+		line-height: 1.4;
+		pointer-events: none;
+		box-shadow: 0 8px 24px -10px rgb(23 26 38 / 0.5);
+	}
+
+	.tip[hidden] {
+		display: none;
+	}
+
+	.tip :global(strong) {
+		font-size: var(--t-ui);
+		color: var(--white);
+	}
+
+	.tip :global(.tip-share) {
+		color: #b7bdcc;
+	}
+
+	@media (max-width: 640px) {
+		.bench {
+			--label-room: 3.6rem;
+			padding: 1rem 0.9rem 0.85rem;
+		}
+
+		.row {
+			grid-template-columns: var(--metrics-narrow);
+			column-gap: 0.7rem;
+			row-gap: 0.35rem;
+			padding-inline: 0.4rem;
+		}
+
+		.value {
+			font-size: var(--t-small);
+		}
+
+		.ref-line {
+			inset-block: -0.3rem;
+		}
+
+		.name {
+			grid-column: 1 / -1;
+			flex-direction: row;
+			flex-wrap: wrap;
+			gap: 0 0.45rem;
+			align-items: baseline;
+		}
+
+		.name-head {
+			display: none;
+		}
+	}
+</style>
