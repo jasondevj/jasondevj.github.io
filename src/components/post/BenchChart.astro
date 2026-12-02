@@ -33,9 +33,9 @@ function magnitude(text: string): number {
 	return parseFloat(match[1]) * (SUFFIX[match[2]] ?? 1);
 }
 
-const scaleMax = columns.map((column, index) => {
+const scaleMax = columns.map((_, index) => {
 	const values = rows.map((row) => magnitude(row.cells[index]));
-	if (reference && column.bar) values.push(magnitude(reference.value));
+	if (reference && index === 0) values.push(magnitude(reference.value));
 	return Math.max(...values);
 });
 
